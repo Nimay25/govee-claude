@@ -29,6 +29,7 @@ STATE = os.path.join(DIR, "state.json")
 LOCK = os.path.join(DIR, "lock")
 LOG = os.path.join(DIR, "log.txt")
 PAUSED = os.path.join(DIR, "paused")
+QUIET = os.path.join(DIR, "lamp-alerts-off")  # menu bar keeps working, the lamp just stops reacting
 FAKE = os.path.join(DIR, "fake-lamp.json")
 SETTINGS = os.path.expanduser("~/.claude/settings.json")
 API = "https://openapi.api.govee.com/router/api/v1"
@@ -216,7 +217,7 @@ def flash(kind, sid=None, token=None):
        kind = "needs": same sweep in red (Claude wants permission), then back.
        kind = "red":   one quick red flash (reminder), then back."""
     c = cfg()
-    if not c.get("device"):
+    if not c.get("device") or os.path.exists(QUIET):
         return
     with locked():
         st = load(STATE, new_state())
@@ -299,6 +300,8 @@ def set_color(text):
         restore(c, home)
         st = load(STATE, new_state())
         st["vibe"] = home
+        if st.get("holding"):  # a question is waiting -> come back to THIS color once you answer
+            st["holding"]["home"] = home
         save(STATE, st)
     if c.get("locked"):  # you picked it on purpose -> that's the new locked color
         conf = load(CONFIG, {})
@@ -306,6 +309,48 @@ def set_color(text):
         save(CONFIG, conf, private=True)
     print(f"Lamp set to {name}" + (f" at {home['brightness']}%" if bright else "") +
           (" (locked)" if c.get("locked") else ""))
+
+
+def set_bright(v):
+    """Just the brightness, keeping the color (and the locked color, if locked)."""
+    c = cfg()
+    v = max(1, min(100, int(v)))
+    with locked():
+        set_brightness(c, v)
+        st = load(STATE, new_state())
+        for h in (st.get("vibe"), (st.get("holding") or {}).get("home")):
+            if h:
+                h["brightness"] = v
+        save(STATE, st)
+    if c.get("locked"):
+        conf = load(CONFIG, {})
+        conf["locked"]["brightness"] = v
+        save(CONFIG, conf, private=True)
+    print(f"Brightness {v}%")
+
+
+def power(on):
+    c = cfg()
+    control(c, "devices.capabilities.on_off", "powerSwitch", 1 if on else 0)
+    print("Lamp " + ("on" if on else "off"))
+
+
+def alerts(on):
+    """Lamp alerts on/off. Off = the lamp never changes for Claude (menu bar still works)."""
+    if on:
+        if os.path.exists(QUIET):
+            os.remove(QUIET)
+        print("Lamp alerts on.")
+        return
+    open(QUIET, "w").close()
+    c = cfg()
+    with locked():  # if it's holding yellow for a question, let it go right now
+        st = load(STATE, new_state())
+        hold = st.pop("holding", None)
+        if hold:
+            save(STATE, st)
+            restore(c, hold["home"])
+    print("Lamp alerts off. The lamp stays your color; the menu bar still shows your chats.")
 
 
 def lock(on):
@@ -447,7 +492,8 @@ def watch(sid, token):
 
 
 def short(text, n=90):
-    text = " ".join(str(text).split())
+    text = " ".join(str(text).replace("**", "").replace("`", "").split())
+    text = " ".join(w for w in text.split(" ") if w not in (">", "#", "##", "###"))
     return text if len(text) <= n else text[: n - 1] + "…"
 
 
@@ -700,6 +746,7 @@ def status():
                               if not s or s["online"] else "NO - lamp isn't on Wi-Fi (fix in Govee Home app)"))
     print(f"locked:   {bool(c.get('locked'))}")
     print(f"paused:   {os.path.exists(PAUSED)}")
+    print(f"alerts:   {'off' if os.path.exists(QUIET) else 'on'}")
     agents = st.get("agents", {}).values()
     for name in (NEEDS, DONE, WORKING):
         print(f"{name + ':':9} {sum(a.get('status') == name for a in agents)} agent(s)")
@@ -758,6 +805,12 @@ def main():
             log(f"web error: {e!r}")
     elif cmd == "color":
         set_color(" ".join(sys.argv[2:]))
+    elif cmd == "bright":
+        set_bright(sys.argv[2])
+    elif cmd == "power":
+        power(sys.argv[2:3] == ["on"])
+    elif cmd == "alerts":
+        alerts(sys.argv[2:3] != ["off"])
     elif cmd == "lock":
         lock(True)
     elif cmd == "unlock":
@@ -768,7 +821,7 @@ def main():
         status()
     else:
         print(__doc__)
-        print("commands: setup | test | sweep | color <name> [brightness] | lock | unlock | clear | pause | resume | status | install | uninstall")
+        print("commands: setup | test | sweep | color <name> [brightness] | bright <1-100> | power on|off | alerts on|off | lock | unlock | clear | pause | resume | status | install | uninstall")
 
 
 if __name__ == "__main__":
